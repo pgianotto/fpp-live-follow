@@ -24,6 +24,7 @@ Servo control strategy
 """
 
 import http.client
+import collections
 import json
 import os
 import sys
@@ -50,7 +51,7 @@ from flask import Flask, Response, jsonify, request
 from core.camera import Camera
 from core.servo_controller import ServoController, ServoBackend, create_backend
 from core.tracker import Tracker
-from modes.live_tracking import LiveTrackingMode
+from modes.live_tracking import LiveTrackingMode, _SERVO_DT
 
 # ── Logging ───────────────────────────────────────────────────────────────────
 # Mirror stdout/stderr into FPP's log directory so this always-on service's
@@ -133,6 +134,33 @@ DEFAULTS = {
     'deadzone_px':            25,
     'tracking_mode':          'face',   # face | body | face_or_body
     'follow_release_timeout': 1.5,
+    # Optional third servo: a torso that turns toward the subject along with
+    # the head pan.  -1 = no torso.  torso_follow is how much of the head's
+    # pan offset from center the torso copies (0.5 = half, 1.0 = all of it).
+    'channel_torso':          -1,
+    'servo_torso_min':        0,
+    'servo_torso_max':        180,
+    'servo_torso_center':     90,
+    'servo_torso_speed':      45,     # degrees/sec, slower than the head
+    'servo_torso_invert':     False,
+    'torso_follow':           0.5,
+    # Where the camera is mounted.  'head': it turns with the head pan/tilt
+    # (the original behaviour — the head turns until the subject is centred).
+    # 'body': it is fixed to the torso or the scene, so turning the head does
+    # not change the picture; the torso centres the subject instead and the
+    # head aims at the subject by its position in the frame.
+    'camera_mount':           'head',
+    # 'body' mount only: how far (in servo degrees) the head turns from center
+    # when the subject is at the left/right or top/bottom edge of the frame.
+    'head_aim_pan':           40,
+    'head_aim_tilt':          25,
+    'camera_hfov':            70,
+    # When the subject has been gone for follow_release_timeout (or tracking is
+    # stopped while no sequence is playing), pan/tilt/torso glide back to FPP's
+    # rest position (90 = the midpoint of each port's calibrated range, where
+    # FPP's "Center" zero behaviour parks the servo) at this many degrees/sec,
+    # and only then are the overlays released.  Avoids snapping back.
+    'return_speed':           20,
 }
 
 def _migrate_legacy_cfg():
@@ -445,8 +473,19 @@ def _check_fpp_servo_outputs():
 
 # ── Tracking config builder ───────────────────────────────────────────────────
 
+def _torso_channel(cfg: dict) -> int:
+    """PCA9685 port for the torso servo, or -1 when no torso is configured."""
+    try:
+        ch = int(cfg.get('channel_torso', -1))
+    except (TypeError, ValueError):
+        return -1
+    if ch < 0 or ch in (cfg.get('channel_pan'), cfg.get('channel_tilt')):
+        return -1
+    return ch
+
+
 def _build_tracking_config(cfg: dict) -> dict:
-    return {
+    tc = {
         'camera':  {'index': cfg['camera_index'],
                     'width': cfg['camera_width'],
                     'height': cfg['camera_height'], 'fps': 30},
@@ -471,8 +510,135 @@ def _build_tracking_config(cfg: dict) -> dict:
             'deadzone_px':    cfg['deadzone_px'],
             'face_smoothing': cfg.get('face_smoothing', 0.25),
             'tracking_mode':  cfg.get('tracking_mode', 'face'),
+            'camera_mount':   cfg.get('camera_mount', 'head'),
+            'head_aim_pan':   float(cfg.get('head_aim_pan', 40)),
+            'head_aim_tilt':  float(cfg.get('head_aim_tilt', 25)),
+            'camera_hfov':    float(cfg.get('camera_hfov', 70)),
         },
     }
+    torso_ch = _torso_channel(cfg)
+    if torso_ch >= 0:
+        tc['hardware']['channel_assignments']['torso'] = torso_ch
+        tc['servos']['torso'] = {
+            'min_angle':    cfg.get('servo_torso_min', 0),
+            'max_angle':    cfg.get('servo_torso_max', 180),
+            'center_angle': cfg.get('servo_torso_center', 90),
+            'speed_limit':  cfg.get('servo_torso_speed', 45),
+            'invert':       bool(cfg.get('servo_torso_invert', False)),
+        }
+    return tc
+
+
+# ── Body-mounted camera tracking ─────────────────────────────────────────────
+
+class BodyCamTrackingMode(LiveTrackingMode):
+    """Tracking for a camera fixed to the torso (or the scene), not the head.
+
+    The head cannot change what the camera sees, so a closed loop on the head
+    would just drive it to its limits.  Instead:
+      * torso (if configured): closed loop — turns until the subject is
+        centred in the frame, at up to servo_torso_speed deg/sec;
+      * head pan/tilt: aims at the subject from its position in the frame,
+        center + head_aim x 2 x (position - 0.5), rate-limited by each
+        servo's speed.  As the torso catches up the subject drifts to the
+        middle of the frame and the head eases back to center.
+    """
+
+    # Mediapipe only produces ~5 detections/s on a Pi 4 and the picture is
+    # already ~0.2 s old when it does.  Steering the torso at a rate taken from
+    # that stale error keeps it turning after the person is centered, so it
+    # overshoots and hunts left-right.  Instead, each new detection sets a
+    # torso *position*: where the torso was when the frame was captured, plus
+    # the person's angular offset in that frame.  Repeated frames then agree on
+    # the same target and the torso settles instead of oscillating.
+    _CAPTURE_LATENCY = 0.2   # s from frame capture to detection result (fallback)
+    _SENSOR_LATENCY  = 0.05  # s from exposure to the frame being read
+    _TORSO_GAIN      = 0.8   # <1: approach slightly under to avoid overshoot
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._torso_target = None
+        self._torso_hist   = collections.deque(maxlen=60)   # (time, angle), ~2 s
+
+    @staticmethod
+    def _toward(cur: float, target: float, speed: float, lo: float, hi: float) -> float:
+        step = max(-speed * _SERVO_DT, min(speed * _SERVO_DT, target - cur))
+        return max(lo, min(hi, cur + step))
+
+    def _torso_angle_at(self, t: float):
+        best = None
+        for ts, ang in self._torso_hist:
+            if ts <= t:
+                best = ang
+            else:
+                break
+        if best is None:
+            best = self._torso_hist[0][1] if self._torso_hist else None
+        return best
+
+    def _raw_subject_x(self, result):
+        mode = self._cfg.get('live_tracking', {}).get('tracking_mode', 'face')
+        if mode in ('face', 'face_or_body') and getattr(result, 'face_detected', False):
+            return result.face_center_x
+        if mode in ('body', 'face_or_body') and getattr(result, 'body_detected', False):
+            return result.body_center_x
+        return None
+
+    def update(self, result):
+        if not self._has_subject:
+            self._torso_target = None
+            self._torso_hist.clear()
+        super().update(result)
+        torso_cfg = self._cfg.get('servos', {}).get('torso')
+        if not (self.active and torso_cfg):
+            return
+        fx = self._raw_subject_x(result)
+        if fx is None:
+            return
+        lt_cfg   = self._cfg.get('live_tracking', {})
+        deadzone = lt_cfg.get('deadzone_px', 25) / self._cfg.get('camera', {}).get('width', 640)
+        err      = fx - 0.5
+        frame_ts = getattr(self, 'frame_ts', None) or (time.time() - self._CAPTURE_LATENCY)
+        ref      = self._torso_angle_at(frame_ts - self._SENSOR_LATENCY)
+        if ref is None:
+            ref = self._servos.get_angle('torso')
+        if abs(err) <= deadzone:
+            if self._torso_target is None:
+                self._torso_target = ref
+            return
+        offset = err * float(lt_cfg.get('camera_hfov', 70)) * self._TORSO_GAIN
+        if torso_cfg.get('invert', False):
+            offset = -offset
+        self._torso_target = max(torso_cfg.get('min_angle', 0),
+                                 min(torso_cfg.get('max_angle', 180), ref + offset))
+
+    def _step(self, sx: float, sy: float):
+        lt_cfg     = self._cfg.get('live_tracking', {})
+        servo_cfgs = self._cfg.get('servos', {})
+        err_x, err_y = sx - 0.5, sy - 0.5
+        # LiveTrackingMode.update() has already flipped sx/sy for the pan/tilt
+        # invert settings.  Those belong to the head only.
+        raw_err_x = -err_x if servo_cfgs.get('pan', {}).get('invert', False) else err_x
+        self.last_frame_x = 0.5 + raw_err_x
+
+        torso_cfg = servo_cfgs.get('torso')
+        if torso_cfg:
+            cur = self._servos.get_angle('torso')
+            self._torso_hist.append((time.time(), cur))
+            if self._torso_target is not None:
+                self._servos.set_servo('torso', self._toward(
+                    cur, self._torso_target, float(torso_cfg.get('speed_limit', 45)),
+                    torso_cfg.get('min_angle', 0), torso_cfg.get('max_angle', 180)))
+
+        for name, err, aim_key in (('pan', err_x, 'head_aim_pan'),
+                                   ('tilt', err_y, 'head_aim_tilt')):
+            cfg = servo_cfgs.get(name, {})
+            target = (float(cfg.get('center_angle', 90))
+                      + float(lt_cfg.get(aim_key, 30)) * 2.0 * err)
+            self._servos.set_servo(name, self._toward(
+                self._servos.get_angle(name), target,
+                float(cfg.get('speed_limit', 150)),
+                cfg.get('min_angle', 0), cfg.get('max_angle', 180)))
 
 
 # ── Daemon state ──────────────────────────────────────────────────────────────
@@ -515,6 +681,11 @@ class LiveFollowDaemon:
         self._start_components()
         self._start_camera_thread()
         self._apply_trigger_mode()
+        threading.Thread(target=self._torso_loop, daemon=True,
+                         name='torso-follow').start()
+        self._homing = False          # gliding home after an explicit stop
+        threading.Thread(target=self._home_loop, daemon=True,
+                         name='glide-home').start()
 
     # ── Component management ─────────────────────────────────────────────────
 
@@ -546,7 +717,9 @@ class LiveFollowDaemon:
                                width=cam_cfg['width'],
                                height=cam_cfg['height'])
         self._tracker.start(cam_cfg['width'], cam_cfg['height'])
-        self._mode = LiveTrackingMode(self._servos, tc)
+        mode_cls = (BodyCamTrackingMode if self.cfg.get('camera_mount') == 'body'
+                    else LiveTrackingMode)
+        self._mode = mode_cls(self._servos, tc)
 
     def _stop_components(self):
         if self._tracker:
@@ -636,10 +809,112 @@ class LiveFollowDaemon:
                 time.sleep(3)
         threading.Thread(target=_loop, daemon=True, name='fpp-status-poll').start()
 
+    # ── Torso follow ─────────────────────────────────────────────────────────
+
+    def _overlay_channels(self) -> list:
+        chans = [self.cfg['channel_pan'], self.cfg['channel_tilt']]
+        torso_ch = _torso_channel(self.cfg)
+        if torso_ch >= 0:
+            chans.append(torso_ch)
+        return chans
+
+    def _torso_loop(self):
+        """Turn the torso toward the subject at 30 Hz, following the head pan.
+
+        Target = torso center + torso_follow x (head pan - head pan center).
+        The head does the quick tracking; the torso eases after it, limited
+        to servo_torso_speed degrees/sec.  Only runs while a subject is being
+        tracked, so the torso's overlay can be released with pan and tilt.
+        """
+        dt = 1.0 / 30
+        while True:
+            time.sleep(dt)
+            try:
+                cfg    = self.cfg
+                servos = self._servos
+                if (not self._tracking or servos is None
+                        or _torso_channel(cfg) < 0
+                        or cfg.get('camera_mount') == 'body'):
+                    continue   # body-mounted camera: BodyCamTrackingMode drives the torso
+                if (isinstance(servos._backend, FppOverlayServoBackend)
+                        and not self._overlay_active):
+                    continue
+                offset = servos.get_angle('pan') - float(cfg.get('servo_pan_center', 90))
+                if cfg.get('servo_torso_invert', False):
+                    offset = -offset
+                follow = max(0.0, min(1.0, float(cfg.get('torso_follow', 0.5))))
+                target = float(cfg.get('servo_torso_center', 90)) + follow * offset
+                target = max(float(cfg.get('servo_torso_min', 0)),
+                             min(float(cfg.get('servo_torso_max', 180)), target))
+                cur  = servos.get_angle('torso')
+                diff = target - cur
+                if abs(diff) < 1.0:        # deadband: don't buzz the servo
+                    continue
+                max_step = float(cfg.get('servo_torso_speed', 45)) * dt
+                step = max(-max_step, min(max_step, diff))
+                servos.set_servo('torso', cur + step)
+            except Exception:
+                pass
+
+    # ── Glide home ───────────────────────────────────────────────────────────
+
+    _REST_ANGLE = 90.0   # FPP's zero-behaviour "Center" = midpoint = 90 here
+
+    def _home_loop(self):
+        """Ease pan/tilt/torso back to rest instead of snapping (30 Hz).
+
+        Runs when the subject has been gone for follow_release_timeout while
+        tracking, or after stop_tracking(glide=True).  Each servo moves toward
+        90 at return_speed deg/sec; once all are there the FPP overlays are
+        released, so FPP's own Center output matches where the servos already
+        are and nothing jumps.  If a subject reappears mid-glide, tracking
+        simply carries on from the current positions.
+        """
+        tick = 1.0 / 30
+        last = time.time()
+        while True:
+            time.sleep(tick)
+            now = time.time()
+            # Overlay writes make each pass take longer than the sleep, so step
+            # by the real elapsed time to keep the glide at return_speed.
+            dt, last = min(0.2, now - last), now
+            try:
+                servos, mode = self._servos, self._mode
+                if servos is None:
+                    continue
+                homing = self._homing
+                if not homing and self._tracking and self._overlay_active:
+                    timeout = float(self.cfg.get('follow_release_timeout', 1.5))
+                    if (not getattr(mode, '_has_subject', False)
+                            and time.time() - self._overlay_last_seen >= timeout):
+                        homing = True
+                if not homing:
+                    continue
+                speed = max(1.0, float(self.cfg.get('return_speed', 20)))
+                done = True
+                for name, cfg in servos._configs.items():
+                    target = max(float(cfg.get('min_angle', 0)),
+                                 min(float(cfg.get('max_angle', 180)), self._REST_ANGLE))
+                    cur  = servos.get_angle(name)
+                    diff = target - cur
+                    if abs(diff) > 0.5:
+                        servos.set_servo(name, cur + max(-speed * dt, min(speed * dt, diff)))
+                        done = False
+                    elif cur != target:
+                        servos.set_servo(name, target)
+                if done:
+                    if isinstance(servos._backend, FppOverlayServoBackend):
+                        servos._backend.delete_channels(self._overlay_channels())
+                    self._overlay_active = False
+                    self._homing = False
+            except Exception:
+                pass
+
     # ── Tracking control ─────────────────────────────────────────────────────
 
     def start_tracking(self):
         self._user_stopped = False
+        self._homing = False
         with self._lock:
             if not self._tracking:
                 self._mode.start()
@@ -648,39 +923,42 @@ class LiveFollowDaemon:
         self._overlay_last_seen = 0.0
         print('[LiveFollow] Tracking started.')
 
-    def stop_tracking(self):
+    def stop_tracking(self, glide: bool = True):
+        """Stop tracking.  With no sequence playing the servos glide home and
+        are released by _home_loop; when a sequence is playing (or glide is
+        False) the overlays are released at once so the sequence takes over."""
+        glide = glide and not self._sequence_playing and self._servos is not None
         with self._lock:
             if self._tracking:
-                self._mode.stop()
+                if glide:
+                    # LiveTrackingMode.stop() minus its instant center_all()
+                    self._mode.active = False
+                    with self._mode._lock:
+                        self._mode._has_subject = False
+                else:
+                    self._mode.stop()
                 self._tracking = False
+        if glide:
+            self._homing = True
+            print('[LiveFollow] Tracking stopped; gliding home.')
+            return
+        self._homing = False
         self._overlay_active = False
-        # Remove pan/tilt overlays so the sequence resumes control of those channels
+        # Remove pan/tilt/torso overlays so the sequence resumes control of those channels
         if self._servos and isinstance(self._servos._backend, FppOverlayServoBackend):
-            pan_ch  = self.cfg['channel_pan']
-            tilt_ch = self.cfg['channel_tilt']
-            self._servos._backend.delete_channels([pan_ch, tilt_ch])
+            self._servos._backend.delete_channels(self._overlay_channels())
         print('[LiveFollow] Tracking stopped.')
 
     def _handle_overlay_release(self, body_in_frame: bool):
-        """Delete pan/tilt overlays when no face/body has been seen for the release timeout.
+        """Note when a subject was last in frame.
 
-        While a subject is in frame the servo loop writes overlays continuously.
-        When the subject leaves the last overlay value would otherwise freeze the
-        servos; this method cleans them up so the sequence resumes control.
+        _home_loop uses this: once no face/body has been seen for
+        follow_release_timeout it glides the servos home and then releases the
+        overlays, so the sequence resumes control without a jump.
         """
-        if not isinstance(self._servos._backend, FppOverlayServoBackend):
-            return
-        now = time.time()
         if body_in_frame:
             self._overlay_active    = True
-            self._overlay_last_seen = now
-        elif self._overlay_active:
-            timeout = float(self.cfg.get('follow_release_timeout', 1.5))
-            if now - self._overlay_last_seen >= timeout:
-                self._overlay_active = False
-                self._servos._backend.delete_channels(
-                    [self.cfg['channel_pan'], self.cfg['channel_tilt']]
-                )
+            self._overlay_last_seen = time.time()
 
     # ── Motion sensor ────────────────────────────────────────────────────────
 
@@ -748,6 +1026,13 @@ class LiveFollowDaemon:
             'follow_active':    self._follow_active,
             'pan':              self._servos.get_angle('pan')  if self._servos else 90,
             'tilt':             self._servos.get_angle('tilt') if self._servos else 90,
+            'torso':            (self._servos.get_angle('torso')
+                                 if self._servos and _torso_channel(self.cfg) >= 0 else None),
+            # body-mount mode: subject's smoothed position across the frame,
+            # 0 = left edge, 0.5 = centre, 1 = right edge (None until tracked)
+            'subject_x':        getattr(self._mode, 'last_frame_x', None),
+            'gliding_home':     bool(self._homing or (self._tracking and self._overlay_active
+                                     and not getattr(self._mode, '_has_subject', True))),
             'head_yaw':         float(r.head_yaw)   if r else 0.0,
             'head_pitch':       float(r.head_pitch) if r else 0.0,
             'cam_running':      self._cam_running,
@@ -766,7 +1051,7 @@ class LiveFollowDaemon:
 
     def reload_config(self):
         self.cfg = _load_cfg()
-        self.stop_tracking()
+        self.stop_tracking(glide=False)
         self._fpp_poll_running = False
         self._poll_generation += 1   # invalidates any running poll thread immediately
         self._cam_running = False

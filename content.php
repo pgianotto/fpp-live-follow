@@ -234,6 +234,42 @@ $hide = fn(bool $hidden) => $hidden ? ' d-none' : '';
         </select>
       </div>
     </div>
+    <div class="row g-2 align-items-center mb-2">
+      <label class="col-md-3 col-form-label" for="cfg-camera_mount">Camera Mount</label>
+      <div class="col-md-9">
+        <select class="form-select" id="cfg-camera_mount" aria-describedby="help-camera-mount">
+          <?php
+          $cur_mount = $cfg['camera_mount'] ?? 'head';
+          foreach (['head' => 'Head — camera turns with the head', 'body' => 'Body — camera on the torso or fixed'] as $val => $label):
+          ?>
+            <option value="<?= $val ?>" <?= $cur_mount === $val ? 'selected' : '' ?>><?= htmlspecialchars($label) ?></option>
+          <?php endforeach; ?>
+        </select>
+        <div id="help-camera-mount" class="form-text">Body: the torso turns to center the person; the head aims at them from where they are in the frame.</div>
+      </div>
+    </div>
+    <div class="row g-2 align-items-center mb-3">
+      <label class="col-md-3 col-form-label" for="cfg-head_aim_pan">Head Aim (°)</label>
+      <div class="col-6 col-md-3">
+        <input class="form-control" id="cfg-head_aim_pan" type="number" step="1" aria-label="Head aim pan"
+               value="<?= htmlspecialchars((string)($cfg['head_aim_pan'] ?? 40)) ?>">
+        <div class="form-text">Pan, at frame edge</div>
+      </div>
+      <div class="col-6 col-md-3">
+        <input class="form-control" id="cfg-head_aim_tilt" type="number" step="1" aria-label="Head aim tilt"
+               value="<?= htmlspecialchars((string)($cfg['head_aim_tilt'] ?? 25)) ?>">
+        <div class="form-text">Tilt, at frame edge</div>
+      </div>
+      <div class="col-md-3 form-text mt-0">Body mount only</div>
+    </div>
+    <div class="row g-2 align-items-center mb-3">
+      <label class="col-md-3 col-form-label" for="cfg-camera_hfov">Camera FOV (°)</label>
+      <div class="col-6 col-md-3">
+        <input class="form-control" id="cfg-camera_hfov" type="number" step="1" min="20" max="160"
+               value="<?= htmlspecialchars((string)($cfg['camera_hfov'] ?? 70)) ?>">
+      </div>
+      <div class="col-md-6 form-text mt-0">Body mount: camera's horizontal view angle. Torso turns too far → lower it; stops short → raise it.</div>
+    </div>
     <div class="table-responsive">
       <table class="table table-sm align-middle mb-2">
         <thead>
@@ -241,6 +277,7 @@ $hide = fn(bool $hidden) => $hidden ? ' d-none' : '';
             <th scope="col"></th>
             <th scope="col">Pan</th>
             <th scope="col">Tilt</th>
+            <th scope="col">Torso</th>
           </tr>
         </thead>
         <tbody>
@@ -255,7 +292,7 @@ $hide = fn(bool $hidden) => $hidden ? ' d-none' : '';
         ?>
         <tr>
           <th scope="row" class="fw-normal text-body-secondary"><?= $label ?></th>
-          <?php foreach (['pan', 'tilt'] as $s): ?>
+          <?php foreach (['pan', 'tilt', 'torso'] as $s): ?>
           <td>
             <input class="form-control form-control-sm" id="cfg-<?= sprintf($key_pat, $s) ?>"
                    type="<?= $type ?>" step="<?= $step ?>" aria-label="<?= ucfirst($s) . ' ' . $label ?>"
@@ -266,7 +303,7 @@ $hide = fn(bool $hidden) => $hidden ? ' d-none' : '';
         <?php endforeach; ?>
         <tr>
           <th scope="row" class="fw-normal text-body-secondary">Invert Direction</th>
-          <?php foreach (['pan', 'tilt'] as $s): ?>
+          <?php foreach (['pan', 'tilt', 'torso'] as $s): ?>
           <td>
             <div class="form-check form-switch m-0">
               <input class="form-check-input" type="checkbox" role="switch" id="cfg-servo_<?= $s ?>_invert"
@@ -278,7 +315,7 @@ $hide = fn(bool $hidden) => $hidden ? ' d-none' : '';
         </tr>
         <tr>
           <th scope="row" class="fw-normal text-body-secondary">Face Smoothing</th>
-          <td colspan="2">
+          <td colspan="3">
             <input class="form-control form-control-sm" id="cfg-face_smoothing" type="number" step="0.05" min="0.05" max="1"
                    aria-describedby="help-smoothing"
                    value="<?= htmlspecialchars((string)($cfg['face_smoothing'] ?? 0.25)) ?>">
@@ -287,9 +324,18 @@ $hide = fn(bool $hidden) => $hidden ? ' d-none' : '';
         </tr>
         <tr>
           <th scope="row" class="fw-normal text-body-secondary">Deadzone (px)</th>
-          <td colspan="2">
+          <td colspan="3">
             <input class="form-control form-control-sm" id="cfg-deadzone_px" type="number"
                    value="<?= htmlspecialchars((string)($cfg['deadzone_px'] ?? 25)) ?>">
+          </td>
+        </tr>
+        <tr>
+          <th scope="row" class="fw-normal text-body-secondary">Return Speed (°/sec)</th>
+          <td colspan="3">
+            <input class="form-control form-control-sm" id="cfg-return_speed" type="number" step="1" min="1"
+                   aria-describedby="help-return"
+                   value="<?= htmlspecialchars((string)($cfg['return_speed'] ?? 20)) ?>">
+            <div id="help-return" class="form-text">How fast the head and torso glide back to center after the person leaves</div>
           </td>
         </tr>
         </tbody>
@@ -370,6 +416,33 @@ $hide = fn(bool $hidden) => $hidden ? ' d-none' : '';
       </div>
     </div>
     <?php endforeach; ?>
+    <?php $cur_torso = (int)($cfg['channel_torso'] ?? -1); ?>
+    <div class="row g-2 align-items-center mb-2">
+      <label class="col-md-3 col-form-label" for="cfg-channel_torso">Torso Channel</label>
+      <div class="col-md-9">
+        <?php if ($servo_ports): ?>
+        <select class="form-select" id="cfg-channel_torso" onchange="onChannelChange('torso', this)">
+          <option value="-1" <?= $cur_torso < 0 ? 'selected' : '' ?>>None — no torso servo</option>
+          <?php foreach ($servo_ports as $p):
+            $sel    = ($cur_torso === (int)$p['value']) ? 'selected' : '';
+            $native = $p['native'] ? ' data-native="' . htmlspecialchars(json_encode($p['native'])) . '"' : '';
+          ?>
+            <option value="<?= (int)$p['value'] ?>" <?= $sel ?><?= $native ?>><?= htmlspecialchars($p['label']) ?></option>
+          <?php endforeach; ?>
+        </select>
+        <?php else: ?>
+        <input class="form-control" id="cfg-channel_torso" type="number" value="<?= $cur_torso ?>">
+        <?php endif; ?>
+      </div>
+    </div>
+    <div class="row g-2 align-items-center mb-2">
+      <label class="col-md-3 col-form-label" for="cfg-torso_follow">Torso Follow</label>
+      <div class="col-6 col-md-3">
+        <input class="form-control" id="cfg-torso_follow" type="number" step="0.05" min="0" max="1"
+               value="<?= htmlspecialchars((string)($cfg['torso_follow'] ?? 0.5)) ?>">
+      </div>
+      <div class="col-md-6 form-text mt-0">Head mount only: share of the head's pan the torso follows (0–1)</div>
+    </div>
     <button type="button" class="btn btn-primary mt-2" onclick="saveConfig()">Save &amp; Apply</button>
   </div>
 </div>
@@ -429,11 +502,12 @@ function saveConfig() {
   const fields = [
     'trigger_mode','motion_sensor_pin','motion_timeout_sec','follow_release_timeout',
     'hardware_type','pca9685_address','pca9685_i2c_bus','pca9685_frequency',
-    'channel_pan','channel_tilt',
-    'tracking_mode',
+    'channel_pan','channel_tilt','channel_torso','torso_follow',
+    'tracking_mode','camera_mount','head_aim_pan','head_aim_tilt','camera_hfov',
     'servo_pan_min','servo_pan_max','servo_pan_center','servo_pan_speed','servo_pan_invert',
     'servo_tilt_min','servo_tilt_max','servo_tilt_center','servo_tilt_speed','servo_tilt_invert',
-    'face_smoothing','deadzone_px',
+    'servo_torso_min','servo_torso_max','servo_torso_center','servo_torso_speed','servo_torso_invert',
+    'face_smoothing','deadzone_px','return_speed',
   ];
   const payload = {};
   fields.forEach(f => {
