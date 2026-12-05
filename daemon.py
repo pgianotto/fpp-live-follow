@@ -562,14 +562,48 @@ class LiveFollowDaemon:
         if not self._camera.start():
             print('[LiveFollow] Camera failed to open.')
             return
+        try:
+            self._camera._cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        except Exception:
+            pass
         self._cam_running = True
-        threading.Thread(target=self._cam_loop, daemon=True).start()
+        self._grab_cond   = threading.Condition()
+        self._grab_frame  = None
+        self._grab_ts     = 0.0
+        self._cam_gen     = getattr(self, '_cam_gen', 0) + 1
+        threading.Thread(target=self._grab_loop, args=(self._cam_gen,), daemon=True).start()
+        threading.Thread(target=self._cam_loop, args=(self._cam_gen,), daemon=True).start()
 
-    def _cam_loop(self):
-        while self._cam_running:
-            ok, frame = self._camera.read()
+    def _grab_loop(self, gen):
+        # Read the camera as fast as it delivers and keep only the newest frame.
+        # Detection runs far slower than the camera's 30 fps; reading one frame
+        # per detection instead takes the oldest frame in the driver's queue,
+        # which on a Pi 4 left the picture ~1.5-2 s behind real life.
+        cam, cond = self._camera, self._grab_cond
+        while self._cam_running and self._cam_gen == gen:
+            ok, frame = cam.read()
             if not ok or frame is None:
+                time.sleep(0.01)
                 continue
+            with cond:
+                self._grab_frame = frame
+                self._grab_ts    = time.time()
+                cond.notify()
+
+    def _cam_loop(self, gen):
+        cond = self._grab_cond
+        while self._cam_running and self._cam_gen == gen:
+            with cond:
+                while self._grab_frame is None and self._cam_running and self._cam_gen == gen:
+                    cond.wait(0.5)
+                if self._cam_gen != gen:
+                    break
+                frame, frame_ts = self._grab_frame, self._grab_ts
+                self._grab_frame = None
+            if frame is None:
+                continue
+            if self._mode is not None:
+                self._mode.frame_ts = frame_ts
             result = self._tracker.process(frame)
             body_in_frame = self._is_body_in_frame(result)
             with self._lock:
